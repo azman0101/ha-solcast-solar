@@ -493,3 +493,13 @@ async def test_retry_recovery_then_schedule_deferred_actuals(
 
     finally:
         await async_cleanup_integration_tests(hass)
+
+
+@pytest.mark.asyncio
+async def test_forecast_budget_exhausted() -> None:
+    """The outer timeout should return a failure reason without reaching the network."""
+    fetcher = Fetcher(mock.Mock())
+    with mock.patch.object(asyncio, "timeout", side_effect=TimeoutError) as timeout:
+        result = await fetcher.fetch_data(hours=48, path=FORECASTS, site="test-site", api_key="test-key")
+    timeout.assert_called_once_with(900)
+    assert result == "Forecast fetch timed out after 900 seconds"
