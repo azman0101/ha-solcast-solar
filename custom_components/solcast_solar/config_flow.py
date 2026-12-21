@@ -26,6 +26,9 @@ from homeassistant.helpers.selector import (
     SelectSelector,  # pyright: ignore[reportUnknownVariableType]
     SelectSelectorConfig,
     SelectSelectorMode,
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
 )
 from homeassistant.util import dt as dt_util
 
@@ -254,7 +257,9 @@ class SolcastSolarFlowHandler(ConfigFlow, domain=DOMAIN):
             data_schema=self.add_suggested_values_to_schema(
                 Schema(
                     {
-                        Required(CONF_API_KEY, default=all_config_data[CONF_API_KEY]): str,
+                        Required(CONF_API_KEY, default=all_config_data[CONF_API_KEY]): TextSelector(
+                            TextSelectorConfig(type=TextSelectorType.PASSWORD, autocomplete="off")
+                        ),
                     }
                 ),  # pyright: ignore[reportArgumentType]
                 submitted_input if errors else None,
@@ -325,7 +330,9 @@ class SolcastSolarFlowHandler(ConfigFlow, domain=DOMAIN):
             data_schema=self.add_suggested_values_to_schema(
                 Schema(
                     {
-                        Required(CONF_API_KEY, default=all_config_data[CONF_API_KEY]): str,
+                        Required(CONF_API_KEY, default=all_config_data[CONF_API_KEY]): TextSelector(
+                            TextSelectorConfig(type=TextSelectorType.PASSWORD, autocomplete="off")
+                        ),
                         Required(API_LIMIT, default=all_config_data[API_LIMIT]): str,
                         Required(AUTO_UPDATE, default=str(all_config_data[AUTO_UPDATE])): SelectSelector(
                             SelectSelectorConfig(options=AUTO_UPDATE_OPTIONS, mode=SelectSelectorMode.DROPDOWN, translation_key=AUTO_UPDATE)
@@ -408,7 +415,9 @@ class SolcastSolarFlowHandler(ConfigFlow, domain=DOMAIN):
             data_schema=self.add_suggested_values_to_schema(
                 Schema(
                     {
-                        Required(CONF_API_KEY, default=""): str,
+                        Required(CONF_API_KEY, default=""): TextSelector(
+                            TextSelectorConfig(type=TextSelectorType.PASSWORD, autocomplete="off")
+                        ),
                         Required(API_LIMIT, default="10"): str,
                         Required(AUTO_UPDATE, default=str(int(not solcast_json_exists))): SelectSelector(
                             SelectSelectorConfig(options=AUTO_UPDATE_OPTIONS, mode=SelectSelectorMode.DROPDOWN, translation_key=AUTO_UPDATE)
@@ -710,7 +719,9 @@ class SolcastSolarOptionFlowHandler(OptionsFlow):
             data_schema=self.add_suggested_values_to_schema(
                 Schema(
                     {
-                        Required(CONF_API_KEY, default=self._options.get(CONF_API_KEY)): str,
+                        Required(CONF_API_KEY, default=self._options.get(CONF_API_KEY)): TextSelector(
+                            TextSelectorConfig(type=TextSelectorType.PASSWORD, autocomplete="off")
+                        ),
                         Required(API_LIMIT, default=self._options[API_LIMIT]): str,
                         Required(AUTO_UPDATE, default=str(int(self._options[AUTO_UPDATE]))): SelectSelector(
                             SelectSelectorConfig(options=update, mode=SelectSelectorMode.DROPDOWN, translation_key=AUTO_UPDATE)
