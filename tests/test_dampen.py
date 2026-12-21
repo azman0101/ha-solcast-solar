@@ -440,10 +440,21 @@ async def test_auto_dampen_issues(
         assert await async_cleanup_integration_tests(hass), "Integration test cleanup failed"
 
 
+@pytest.mark.parametrize("missing_periods", ["none", "interior", "tail"])
+@pytest.mark.parametrize(
+    ("excluded_sites", "first_site_index"),
+    [
+        pytest.param([], 0, id="all-sites"),
+        pytest.param(["1111-1111-1111-1111"], 1, id="first-site-excluded"),
+    ],
+)
 async def test_auto_dampen_factor_from_today_only(
     recorder_mock: Recorder,
     hass: HomeAssistant,
     caplog: pytest.LogCaptureFixture,
+    missing_periods: str,
+    excluded_sites: list[str],
+    first_site_index: int,
 ) -> None:
     """Test that only forecasts from local midnight today carry an automated dampening factor."""
 
@@ -452,6 +463,7 @@ async def test_auto_dampen_factor_from_today_only(
         options[GET_ACTUALS] = True
         options[USE_ACTUALS] = 1
         options[AUTO_DAMPEN] = True
+        options[EXCLUDE_SITES] = excluded_sites
         options[GENERATION_ENTITIES] = [
             "sensor.solar_export_sensor_1111_1111_1111_1111",
             "sensor.solar_export_sensor_2222_2222_2222_2222",
@@ -461,6 +473,26 @@ async def test_auto_dampen_factor_from_today_only(
         solcast: SolcastApi = entry.runtime_data.coordinator.solcast
 
         day_start = solcast.dt_helper.day_start_utc()
+        retained = {
+            "none": lambda period: True,
+            "interior": lambda period: period != day_start + timedelta(hours=12),
+            "tail": lambda period: period < day_start + timedelta(days=1),
+        }[missing_periods]
+        first_site = solcast.sites[first_site_index][RESOURCE_ID]
+        for data in (solcast.data, solcast.data_undampened):
+            data[SITE_INFO][first_site][FORECASTS] = [
+                forecast
+                for forecast in data[SITE_INFO][first_site][FORECASTS]
+                if retained(forecast[PERIOD_START])
+            ]
+        solcast.dampening.auto_factors.clear()
+        await solcast.dampening.apply_forward()
+        assert await solcast.build_forecast_data()
+        expected_factors = solcast.dampening.auto_factors.copy()
+        solcast.dampening.auto_factors = dict.fromkeys(expected_factors, -1.0)
+        await solcast.dampening.apply_forward()
+        assert solcast.dampening.auto_factors == expected_factors
+
         past = [f for f in solcast.data_forecasts if f[PERIOD_START] < day_start]
         current = [f for f in solcast.data_forecasts if f[PERIOD_START] >= day_start]
 
@@ -530,7 +562,11 @@ async def test_apply_recovered_history_backfills_missing_actuals(caplog: pytest.
         forecast_entry_update=SolcastApi.forecast_entry_update,
         fetcher=SimpleNamespace(sort_and_prune=sort_and_prune),
     )
-    dampening.get_factor = lambda _site, _period_start, _interval_pv50: 0.6 if _interval_pv50 == 1.0 else 0.8  # pyright: ignore[reportAttributeAccessIssue]
+
+    async def get_factor(_site: str, _period_start: dt, _interval_pv50: float) -> float:
+        return 0.6 if _interval_pv50 == 1.0 else 0.8
+
+    dampening.get_factor = get_factor  # pyright: ignore[reportAttributeAccessIssue]
 
     caplog.clear()
     await dampening.apply_recovered_history({site_id: {period_start.timestamp(), next_period_start.timestamp()}})
@@ -572,7 +608,11 @@ async def test_apply_recovered_history_logs_nonconsecutive_date_spans(caplog: py
         forecast_entry_update=SolcastApi.forecast_entry_update,
         fetcher=SimpleNamespace(sort_and_prune=sort_and_prune),
     )
-    dampening.get_factor = lambda _site, _period_start, _interval_pv50: 0.6 if _interval_pv50 == 1.0 else 0.8  # pyright: ignore[reportAttributeAccessIssue]
+
+    async def get_factor(_site: str, _period_start: dt, _interval_pv50: float) -> float:
+        return 0.6 if _interval_pv50 == 1.0 else 0.8
+
+    dampening.get_factor = get_factor  # pyright: ignore[reportAttributeAccessIssue]
 
     caplog.clear()
     await dampening.apply_recovered_history({site_id: {period_start.timestamp(), gap_period_start.timestamp()}})
