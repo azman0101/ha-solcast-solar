@@ -7,7 +7,7 @@ import logging
 from pathlib import Path
 import re
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import custom_components.solcast_solar as solcast_module
 from custom_components.solcast_solar import state
@@ -61,6 +61,10 @@ from custom_components.solcast_solar.const import (
     HARD_LIMIT,
     HARD_LIMIT_API,
     KEY_ESTIMATE,
+    PROXY_FORECAST_CRON,
+    PROXY_MODE,
+    PROXY_POLL_DELAY_SECONDS,
+    PROXY_SAVED_AUTO_UPDATE,
     RESET,
     SITE_DAMP,
     SITE_EXPORT_ENTITY,
@@ -73,6 +77,7 @@ from custom_components.solcast_solar.coordinator import SolcastUpdateCoordinator
 from custom_components.solcast_solar.enums import HistoryType
 from custom_components.solcast_solar.solcastapi import LoadStatus, SolcastApi
 from freezegun.api import FrozenDateTimeFactory
+from probatio import to_field_list
 import pytest
 
 from homeassistant import config_entries
@@ -82,7 +87,8 @@ from homeassistant.config_entries import ConfigEntryState, ConfigFlowResult
 from homeassistant.const import CONF_API_KEY
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import entity_registry as er, translation
+from homeassistant.helpers.config_validation import custom_serializer
 
 from . import (
     DEFAULT_INPUT1,
@@ -155,6 +161,18 @@ def _assert_flow_error(result: ConfigFlowResult, reason: str) -> None:
         assert reason in description_placeholders["error_detail"]
     else:
         assert errors["base"] == reason
+
+
+def _assert_api_key_password_field(result: ConfigFlowResult) -> dict[str, Any]:
+    """Check the API-key field sent to the frontend remains masked."""
+    assert result["type"] is FlowResultType.FORM  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    schema = result.get("data_schema")
+    assert schema is not None
+    fields = to_field_list(schema, custom_serializer=custom_serializer)
+    field = next(field for field in fields if field["name"] == CONF_API_KEY)  # pyright: ignore[reportArgumentType]
+    assert field["selector"]["text"]["type"] == "password"  # pyright: ignore[reportArgumentType]
+    assert field["selector"]["text"]["autocomplete"] == "off"  # pyright: ignore[reportArgumentType]
+    return field  # pyright: ignore[reportReturnType]
 
 
 API_KEY1 = "65sa6d46-sadf876_sd54"
@@ -506,13 +524,15 @@ async def test_reconfigure_api_key1(
 async def test_reconfigure_errors_then_unchanged_does_not_update(hass: HomeAssistant) -> None:
     """Test unchanged reconfigure values are a no-op after validation errors."""
 
-    entry = MockConfigEntry(domain=DOMAIN, data={"legacy": "value"}, options=copy.deepcopy(DEFAULT_INPUT1), title=TITLE)
+    entry = MockConfigEntry(domain=DOMAIN, version=CONFIG_VERSION, data={"legacy": "value"}, options=copy.deepcopy(DEFAULT_INPUT1), title=TITLE)
     entry.add_to_hass(hass)
     result = await hass.config_entries.flow.async_init(
         DOMAIN,
         context={"source": config_entries.SOURCE_RECONFIGURE, "entry_id": entry.entry_id},
         data=entry.data,
     )
+
+    assert result["type"] is FlowResultType.FORM, result
 
     for user_input, reason in (
         ({CONF_API_KEY: f"{KEY1},{KEY1}", API_LIMIT: "10", AUTO_UPDATE: "1"}, EXCEPTION_API_DUPLICATE),
@@ -545,6 +565,151 @@ async def test_reconfigure_errors_then_unchanged_does_not_update(hass: HomeAssis
     mock_mark_reset_old_key.assert_not_called()
     mock_update_entry.assert_not_called()
     mock_schedule_reload.assert_not_called()
+
+
+@pytest.mark.parametrize("language", [pytest.param("en", id="english"), pytest.param("de", id="german")])
+@pytest.mark.parametrize(
+    "auto_update_input",
+    [pytest.param({}, id="field-absent"), pytest.param({AUTO_UPDATE: "0"}, id="stale-form")],
+)
+async def test_proxy_reconfigure_preserves_auto_update(hass: HomeAssistant, language: str, auto_update_input: dict[str, str]) -> None:
+    """An unloaded proxy entry preserves auto-update while accepting a new API limit."""
+    hass.config.language = language
+    options = {**DEFAULT_INPUT1, PROXY_MODE: True, PROXY_SAVED_AUTO_UPDATE: DEFAULT_INPUT1[AUTO_UPDATE]}
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options=options, title=TITLE)
+    entry.add_to_hass(hass)
+    assert entry.state is ConfigEntryState.NOT_LOADED
+    flow = SolcastSolarFlowHandler()
+    flow.hass = hass
+    flow.context = {"source": config_entries.SOURCE_RECONFIGURE, "entry_id": entry.entry_id}
+
+    result = await flow.async_step_reconfigure(entry.data)  # pyright: ignore[reportAttributeAccessIssue]
+
+    assert result.get("type") == FlowResultType.FORM
+    assert result.get("step_id") == "reconfigure_confirm"
+    schema = result.get("data_schema")
+    assert schema is not None
+    assert AUTO_UPDATE not in schema.schema
+    translations = await translation.async_get_translations(hass, language, "options", {DOMAIN})
+    notice = translations[f"component.{DOMAIN}.options.step.init.sections.proxy_notice.description"]
+    placeholders = result.get("description_placeholders")
+    assert placeholders is not None
+    assert placeholders["proxy_notice"] == notice
+    config_translations = await translation.async_get_translations(hass, language, "config", {DOMAIN})
+    assert config_translations[f"component.{DOMAIN}.config.step.reconfigure_confirm.description"].endswith("{proxy_notice}")
+
+    state_clear = AsyncMock()
+    with (
+        patch("custom_components.solcast_solar.config_flow.state.async_get") as mock_state_get,
+        patch.object(hass.config_entries, "async_schedule_reload") as mock_schedule_reload,
+    ):
+        mock_state_get.return_value.async_clear = state_clear
+        result = await flow.async_step_reconfigure_confirm(  # pyright: ignore[reportAttributeAccessIssue]
+            {CONF_API_KEY: KEY1, API_LIMIT: "9", **auto_update_input}
+        )
+
+    assert result.get("type") == FlowResultType.ABORT
+    assert result.get("reason") == AFFIRMATION_RECONFIGURED
+    assert entry.options[API_LIMIT] == "9"
+    assert entry.options[AUTO_UPDATE] == options[AUTO_UPDATE]
+    assert entry.options[PROXY_SAVED_AUTO_UPDATE] == options[PROXY_SAVED_AUTO_UPDATE]
+    mock_state_get.assert_awaited_once_with(hass, entry.entry_id)
+    state_clear.assert_awaited_once()
+    mock_schedule_reload.assert_called_once_with(entry.entry_id)
+
+
+@pytest.mark.parametrize(
+    "language",
+    [pytest.param(path.stem, id=path.stem) for path in sorted((Path(solcast_module.__file__).parent / "translations").glob("*.json"))],
+)
+@pytest.mark.parametrize("proxy_mode", [pytest.param(True, id="proxy-detected"), pytest.param(False, id="proxy-disabled")])
+async def test_reconfigure_localized_notices(hass: HomeAssistant, language: str, proxy_mode: bool) -> None:
+    """Render exactly one localized scheduling notice, without translation fallback."""
+    hass.config.language = language
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options={**DEFAULT_INPUT1, PROXY_MODE: proxy_mode})
+    entry.add_to_hass(hass)
+    flow = SolcastSolarFlowHandler()
+    flow.hass = hass
+    flow.context = {"source": config_entries.SOURCE_RECONFIGURE, "entry_id": entry.entry_id}
+
+    result = await flow.async_step_reconfigure(entry.data)  # pyright: ignore[reportAttributeAccessIssue]
+
+    localized = json.loads((Path(solcast_module.__file__).parent / "translations" / f"{language}.json").read_text())
+    step = localized["config"]["step"]["reconfigure_confirm"]
+    automation_notice = step["sections"]["auto_update_notice"]["description"]
+    proxy_notice = localized["options"]["step"]["init"]["sections"]["proxy_notice"]["description"]
+    placeholders = result.get("description_placeholders")
+    assert placeholders is not None
+    assert placeholders["auto_update_notice"] == {True: "", False: f"{automation_notice}\n\n"}[proxy_mode]
+    assert placeholders["proxy_notice"] == {True: proxy_notice, False: ""}[proxy_mode]
+    translations = await translation.async_get_translations(hass, language, "config", {DOMAIN})
+    template = translations[f"component.{DOMAIN}.config.step.reconfigure_confirm.description"]
+    assert template == step["description"]
+    rendered = template.format(**placeholders)
+    assert (automation_notice in rendered) is not proxy_mode
+    assert (proxy_notice in rendered) is proxy_mode
+    assert "{" not in rendered
+    schema = result.get("data_schema")
+    assert schema is not None
+    assert (AUTO_UPDATE in schema.schema) is not proxy_mode
+
+
+def test_notice_source_matches_english_translation() -> None:
+    """Keep the custom integration's source notices aligned with English translations."""
+    directory = Path(solcast_module.__file__).parent
+    source = json.loads((directory / "strings.json").read_text())
+    english = json.loads((directory / "translations" / "en.json").read_text())
+    assert source["config"]["step"]["reconfigure_confirm"] == english["config"]["step"]["reconfigure_confirm"]
+    assert source["config"]["step"]["user"] == english["config"]["step"]["user"]
+    assert source["options"]["step"]["init"] == english["options"]["step"]["init"]
+
+
+@pytest.mark.parametrize(
+    ("language", "guidance"),
+    [
+        pytest.param("en", "Check status.solcast.com for API status updates.", id="en"),
+        pytest.param("de", "Aktuelle Informationen zum API-Status finden Sie auf status.solcast.com.", id="de"),
+        pytest.param("es", "Consulte status.solcast.com para obtener actualizaciones sobre el estado de la API.", id="es"),
+        pytest.param("fr", "Consultez status.solcast.com pour les mises à jour sur l'état de l'API.", id="fr"),
+        pytest.param("it", "Consulta status.solcast.com per aggiornamenti sullo stato dell'API.", id="it"),
+        pytest.param("ja", "APIの稼働状況の最新情報は status.solcast.com で確認してください。", id="ja"),
+        pytest.param("nl", "Raadpleeg status.solcast.com voor updates over de API-status.", id="nl"),
+        pytest.param("pl", "Sprawdź status.solcast.com, aby uzyskać aktualne informacje o stanie API.", id="pl"),
+        pytest.param("pt", "Consulte status.solcast.com para obter atualizações sobre o estado da API.", id="pt"),
+        pytest.param("sk", "Aktuálne informácie o stave API nájdete na status.solcast.com.", id="sk"),
+        pytest.param("ur", "API کی حیثیت کے بارے میں تازہ ترین معلومات کے لیے status.solcast.com دیکھیں۔", id="ur"),
+    ],
+)
+def test_localized_status_page_guidance(language: str, guidance: str) -> None:
+    """Setup and repair notices link hobbyists to the API status page."""
+    directory = Path(solcast_module.__file__).parent
+    localized = json.loads((directory / "translations" / f"{language}.json").read_text())
+    setup_description = localized["config"]["step"]["user"]["description"]
+    repair_description = localized["issues"]["api_unavailable"]["description"]
+    assert guidance in setup_description
+    assert f"* {guidance}" in repair_description
+    assert setup_description.count("status.solcast.com") == 1
+    assert repair_description.count("status.solcast.com") == 1
+
+
+@pytest.mark.parametrize("proxy_mode", [pytest.param(True, id="proxy-detected"), pytest.param(False, id="proxy-disabled")])
+async def test_reconfigure_uses_current_runtime_proxy_state(hass: HomeAssistant, proxy_mode: bool) -> None:
+    """Runtime proxy detection overrides the persisted reconfigure state."""
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options={**DEFAULT_INPUT1, PROXY_MODE: not proxy_mode})
+    flow = SolcastSolarFlowHandler()
+    flow.hass = hass
+    flow._entry = entry  # pyright: ignore[reportAttributeAccessIssue]
+
+    with patch.object(entry, "runtime_data", create=True) as runtime_data:
+        runtime_data.coordinator.solcast.proxy_mode = proxy_mode
+        result = await flow.async_step_reconfigure_confirm()  # pyright: ignore[reportAttributeAccessIssue]
+
+    schema = result.get("data_schema")
+    assert schema is not None
+    assert (AUTO_UPDATE in schema.schema) is not proxy_mode
+    placeholders = result.get("description_placeholders")
+    assert placeholders is not None
+    assert bool(placeholders["proxy_notice"]) is proxy_mode
 
 
 @pytest.mark.parametrize(("set", "options", "to_assert"), TEST_KEY_CHANGES)
@@ -645,6 +810,92 @@ async def test_reconfigure_api_quota(
         assert await async_cleanup_integration_tests(hass), "Integration test cleanup failed"
 
 
+@pytest.mark.parametrize(
+    ("source", "step_id", "proxy_mode", "initial_data", "base_input", "initial_key", "entry_domain"),
+    [
+        pytest.param(
+            config_entries.SOURCE_USER,
+            "user",
+            False,
+            None,
+            {API_LIMIT: "10", AUTO_UPDATE: "1"},
+            "",
+            "test",
+            id="user",
+        ),
+        pytest.param(
+            config_entries.SOURCE_REAUTH,
+            "reauth_confirm",
+            False,
+            {},
+            {},
+            f"{API_KEY1},{API_KEY2}",
+            DOMAIN,
+            id="reauth",
+        ),
+        pytest.param(
+            config_entries.SOURCE_RECONFIGURE,
+            "reconfigure_confirm",
+            False,
+            {},
+            {API_LIMIT: "10", AUTO_UPDATE: "1"},
+            f"{API_KEY1},{API_KEY2}",
+            DOMAIN,
+            id="reconfigure",
+        ),
+        pytest.param(
+            config_entries.SOURCE_RECONFIGURE,
+            "reconfigure_confirm",
+            True,
+            {},
+            {API_LIMIT: "10"},
+            f"{API_KEY1},{API_KEY2}",
+            DOMAIN,
+            id="proxy-reconfigure",
+        ),
+    ],
+)
+async def test_config_api_key_password_selector(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    source: str,
+    step_id: str,
+    proxy_mode: bool,
+    initial_data: dict[str, Any] | None,
+    base_input: dict[str, str],
+    initial_key: str,
+    entry_domain: str,
+) -> None:
+    """Keep initial and redisplayed API-key config fields masked."""
+    entry = MockConfigEntry(domain=entry_domain, version=CONFIG_VERSION, data={}, options={**DEFAULT_INPUT2_COPY, PROXY_MODE: proxy_mode})
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": source, "entry_id": entry.entry_id},
+        data=initial_data,
+    )
+
+    assert result["step_id"] == step_id  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    assert _assert_api_key_password_field(result)["default"] == initial_key
+
+    duplicate_keys = f"{API_KEY1},{API_KEY1}"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], user_input={**base_input, CONF_API_KEY: duplicate_keys})
+    _assert_flow_error(result, EXCEPTION_API_DUPLICATE)
+    _assert_api_key_password_field(result)
+    assert _schema_suggested_values(result)[CONF_API_KEY] == duplicate_keys
+
+    submitted_keys = f"{API_KEY2},{API_KEY1}"
+    with patch(
+        "custom_components.solcast_solar.config_flow.validate_sites",
+        return_value=(403, "Forbidden"),
+    ):
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], user_input={**base_input, CONF_API_KEY: submitted_keys})
+    _assert_flow_error(result, "Forbidden")
+    _assert_api_key_password_field(result)
+    assert _schema_suggested_values(result)[CONF_API_KEY] == submitted_keys
+    assert entry.options[CONF_API_KEY] == f"{API_KEY1},{API_KEY2}"
+
+
 @pytest.mark.parametrize(("user_input", "reason"), TEST_API_KEY)
 async def test_options_api_key(hass: HomeAssistant, user_input: dict[str, Any], reason: str | None) -> None:
     """Test that valid/invalid API key is handled in option flow init."""
@@ -661,6 +912,78 @@ async def test_options_api_key(hass: HomeAssistant, user_input: dict[str, Any], 
         assert result["errors"]["base"] == reason  # type: ignore[index]
         assert _schema_suggested_values(result)[CONF_API_KEY] == user_input[CONF_API_KEY]  # type: ignore[arg-type]
         mock_set_sensitive.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "language",
+    [pytest.param(path.stem, id=path.stem) for path in sorted((Path(solcast_module.__file__).parent / "translations").glob("*.json"))],
+)
+@pytest.mark.parametrize("stale_input", [pytest.param(False, id="field-absent"), pytest.param(True, id="stale-form")])
+async def test_proxy_options_preserve_auto_update(hass: HomeAssistant, language: str, stale_input: bool) -> None:
+    """Persisted proxy detection hides the placebo control and ignores stale submissions."""
+    hass.config.language = language
+    options = {**DEFAULT_INPUT1, PROXY_MODE: True, PROXY_SAVED_AUTO_UPDATE: DEFAULT_INPUT1[AUTO_UPDATE]}
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options=options)
+    entry.add_to_hass(hass)
+    flow = SolcastSolarOptionFlowHandler(entry)
+    flow.hass = hass
+
+    result = await flow.async_step_init()
+
+    assert result.get("type") == FlowResultType.FORM
+    schema = result.get("data_schema")
+    assert schema is not None
+    assert AUTO_UPDATE not in schema.schema
+    translations = await translation.async_get_translations(hass, language, "options", {DOMAIN})
+    notice = translations[f"component.{DOMAIN}.options.step.init.sections.proxy_notice.description"]
+    placeholders = result.get("description_placeholders")
+    assert placeholders is not None
+    assert placeholders["proxy_notice"] == notice
+    english = "A Solcast API proxy is in use. Auto-update follows the proxy schedule until the proxy is disabled."
+    assert (notice == english) == (language == "en")
+    localized = json.loads((Path(solcast_module.__file__).parent / "translations" / f"{language}.json").read_text())
+    assert notice == localized["options"]["step"]["init"]["sections"]["proxy_notice"]["description"]
+    rendered = translations[f"component.{DOMAIN}.options.step.init.description"].format(**placeholders)
+    assert notice in rendered
+    assert localized["config"]["step"]["reconfigure_confirm"]["sections"]["auto_update_notice"]["description"] not in rendered
+    assert "{" not in rendered
+
+    custom_hours = int(options[CUSTOM_HOURS]) + 1
+    submitted = {**DEFAULT_INPUT1, CUSTOM_HOURS: custom_hours, SITE_EXPORT_ENTITY: []}
+    submitted.pop(AUTO_UPDATE)
+    submitted.update({AUTO_UPDATE: "0"} if stale_input else {})
+    with patch.object(flow, "check_dead"):
+        result = await flow.async_step_init(submitted)
+
+    assert result.get("type") == FlowResultType.ABORT
+    assert result.get("reason") == AFFIRMATION_RECONFIGURED
+    assert entry.options[CUSTOM_HOURS] == custom_hours
+    assert entry.options[AUTO_UPDATE] == options[AUTO_UPDATE]
+    assert entry.options[PROXY_SAVED_AUTO_UPDATE] == options[PROXY_SAVED_AUTO_UPDATE]
+
+
+@pytest.mark.parametrize("proxy_mode", [pytest.param(True, id="proxy-detected"), pytest.param(False, id="proxy-disabled")])
+async def test_options_use_current_runtime_proxy_state(recorder_mock: Recorder, hass: HomeAssistant, proxy_mode: bool) -> None:
+    """Live detection overrides persisted state when deciding whether to offer auto-update."""
+    try:
+        entry = await async_init_integration(hass, DEFAULT_INPUT1)
+        await entry.runtime_data.coordinator.tasks_cancel()
+        await entry.runtime_data.coordinator.solcast.tasks_cancel()
+        entry.runtime_data.coordinator.solcast.proxy_mode = proxy_mode
+        hass.config_entries.async_update_entry(entry, options={**entry.options, PROXY_MODE: not proxy_mode})
+        flow = SolcastSolarOptionFlowHandler(entry)
+        flow.hass = hass
+
+        result = await flow.async_step_init()
+
+        schema = result.get("data_schema")
+        assert schema is not None
+        placeholders = result.get("description_placeholders")
+        assert placeholders is not None
+        assert (AUTO_UPDATE in schema.schema) is not proxy_mode
+        assert bool(placeholders["proxy_notice"]) is proxy_mode
+    finally:
+        await async_cleanup_integration_tests(hass)
 
 
 async def test_options_api_key_invalid(hass: HomeAssistant) -> None:
@@ -692,6 +1015,41 @@ async def test_options_api_key_invalid(hass: HomeAssistant) -> None:
         session_clear(MOCK_BUSY)
 
         mock_set_sensitive.assert_not_awaited()
+
+
+@pytest.mark.parametrize("proxy_mode", [pytest.param(False, id="direct"), pytest.param(True, id="proxy")])
+async def test_options_api_key_password_selector(recorder_mock: Recorder, hass: HomeAssistant, proxy_mode: bool) -> None:
+    """Keep initial and redisplayed API-key options fields masked."""
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options={**DEFAULT_INPUT2_COPY, PROXY_MODE: proxy_mode})
+    entry.add_to_hass(hass)
+    flow = SolcastSolarOptionFlowHandler(entry)
+    flow.hass = hass
+    result = await flow.async_step_init()
+
+    assert result["step_id"] == "init"  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    assert _assert_api_key_password_field(result)["default"] == f"{API_KEY1},{API_KEY2}"
+
+    duplicate_keys = f"{API_KEY1},{API_KEY1}"
+    user_input = {
+        **DEFAULT_INPUT2_COPY,
+        CONF_API_KEY: duplicate_keys,
+        SITE_EXPORT_ENTITY: [],
+    }
+    result = await flow.async_step_init(user_input)
+    _assert_flow_error(result, EXCEPTION_API_DUPLICATE)
+    _assert_api_key_password_field(result)
+    assert _schema_suggested_values(result)[CONF_API_KEY] == duplicate_keys
+
+    submitted_keys = f"{API_KEY2},{API_KEY1}"
+    with patch(
+        "custom_components.solcast_solar.config_flow.validate_sites",
+        return_value=(403, "Forbidden"),
+    ):
+        result = await flow.async_step_init({**user_input, CONF_API_KEY: submitted_keys})
+    _assert_flow_error(result, "Forbidden")
+    _assert_api_key_password_field(result)
+    assert _schema_suggested_values(result)[CONF_API_KEY] == submitted_keys
+    assert entry.options[CONF_API_KEY] == f"{API_KEY1},{API_KEY2}"
 
 
 async def test_options_api_key_change_sets_sensitive(hass: HomeAssistant) -> None:
@@ -987,7 +1345,7 @@ async def test_entry_options_upgrade(
     """Test that entry options are upgraded as expected."""
 
     _start_version = 3
-    _final_version = 19
+    _final_version = 20
     _v3options: dict[str, Any] = {
         CONF_API_KEY: "1",
         "const_disableautopoll": False,
@@ -1035,6 +1393,12 @@ async def test_entry_options_upgrade(
         # V19
         assert entry.options.get(API_LIMIT) == "10"
         assert entry.options.get(CUSTOM_HOURS) == 1
+        # V20
+        assert entry.options.get(PROXY_MODE) is False
+        assert entry.options.get(PROXY_POLL_DELAY_SECONDS) == 5
+        assert entry.options.get(PROXY_SAVED_AUTO_UPDATE) == 0
+        # V21
+        assert entry.options.get(PROXY_FORECAST_CRON) is None
 
         assert await hass.config_entries.async_unload(entry.entry_id), "Config entry unload failed"
         await hass.async_block_till_done()

@@ -5,7 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from custom_components.solcast_sim.repairs import (  # pyright: ignore[reportMissingImports]
+from custom_components.solcast_sim.repairs import (
     REPAIR_ACTION,
     REPAIR_ACTION_KEEP,
     REPAIR_ACTION_SYNC,
@@ -83,8 +83,7 @@ def _make_repair_flow(hass: HomeAssistant, entry_id: str) -> ApiKeyMismatchRepai
     flow = ApiKeyMismatchRepairFlow(entry_id)
     flow.hass = hass
     flow.handler = "solcast_sim"
-    # As the flow manager does; assigning `issue_id` directly is deprecated in Home Assistant dev.
-    flow.context = {"issue_id": f"api_key_mismatch_{entry_id}"}
+    flow.context =  {"issue_id": f"api_key_mismatch_{entry_id}"}
     return flow
 
 
